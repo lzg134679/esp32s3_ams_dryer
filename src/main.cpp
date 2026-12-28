@@ -416,6 +416,8 @@ float getCpuUsage();
 void publishPerformanceData(float cpuUsage, float ramUsage, float ramUsed, float ramTotal, float psramUsage, float psramUsed, float psramTotal, float flashUsage, float flashUsed, float flashTotal);
 void publishCurrentPerformanceData();
 
+#include "Enhance.h"
+
 void setup() {
   Serial.begin(115200);
 
@@ -541,6 +543,8 @@ void setup() {
     Kd = 1.0;
   }
 
+  loadEnhancedSettings();
+
   // 初始化PID输入/设定值
   pidSetpointTemp = targetTemp;
   pidInputTemp = targetTemp;
@@ -572,9 +576,13 @@ void setup() {
     tempHistory_web[i].chamberTemp_web = 0;
     tempHistory_web[i].timestamp_web = 0;
   }
+
+  ntpBegin();
+  watchdogStart();
 }
 
 void loop() {
+  watchdogFeed();
   // 处理Web请求
   server.handleClient();
   handleButtons();
@@ -645,7 +653,10 @@ void loop() {
 
   // 间隔时间更新系统状态
   if (currentMillis - lastUpdateTime > 200) {
-    publishState();
+    if (currentMillis - lastStatePublish >= 2000) {
+      lastStatePublish = currentMillis;
+      publishState();
+    }
     // 处理PID自动整定
     if (autotuneState != ATUNE_OFF) {
       handleAutoTune();
@@ -686,6 +697,7 @@ void loop() {
   }
 
   // 安全监测
+  enhancedLoop();
   if (autotuneState == ATUNE_OFF) {
     safetyCheck();
   }
@@ -891,10 +903,10 @@ void handleAutoTune() {
       if (currentTemp > pidAutotuneTarget - 5.0) {
         autotuneState = ATUNE_HEATING;
         output = HIGH;
-        ledcWrite(HEATER_PWM_CHANNEL, (int)PID_AUTOTUNE_OUTPUT_STEP);
+        ledcWrite(HEATER_PWM_CHANNEL, min((int)PID_AUTOTUNE_OUTPUT_STEP, heaterMaxPwm()));
         autotuneData.periodStart = now;
       } else {
-        ledcWrite(HEATER_PWM_CHANNEL, 255); // 全功率加热
+        ledcWrite(HEATER_PWM_CHANNEL, heaterMaxPwm()); // 全功率加热(受功率上限限制)
       }
       break;
       
@@ -942,7 +954,7 @@ void handleAutoTune() {
         
         // 重新加热
         output = HIGH;
-        ledcWrite(HEATER_PWM_CHANNEL, (int)PID_AUTOTUNE_OUTPUT_STEP);
+        ledcWrite(HEATER_PWM_CHANNEL, min((int)PID_AUTOTUNE_OUTPUT_STEP, heaterMaxPwm()));
         autotuneState = ATUNE_HEATING;
         
         // 更新周期开始时间
@@ -1176,19 +1188,22 @@ void updateAutoTuneDisplay() {
 }
 
 // 温度滤波函数
+float tempFilterValue = NAN;
 float filteredTemperature(float newTemp) {
-  static float filtered = NAN;
-  
-  if (isnan(filtered)) {
-    filtered = newTemp;
+  if (isnan(tempFilterValue)) {
+    tempFilterValue = newTemp;
   } else {
-    filtered = (1.0 - TEMP_FILTER_WEIGHT) * filtered + TEMP_FILTER_WEIGHT * newTemp;
+    tempFilterValue = (1.0 - TEMP_FILTER_WEIGHT) * tempFilterValue + TEMP_FILTER_WEIGHT * newTemp;
   }
   
-  return filtered;
+  return tempFilterValue;
 }
 
 void setupPins() {
+  // 加热器引脚上电即拉低
+  pinMode(HEATER_PWM_PIN, OUTPUT);
+  digitalWrite(HEATER_PWM_PIN, LOW);
+
   // 风扇PWM
   ledcSetup(FAN_PWM_CHANNEL, PWM_FREQUENCY, PWM_RESOLUTION);
   ledcAttachPin(FAN_PWM_PIN, FAN_PWM_CHANNEL);
@@ -1302,6 +1317,7 @@ void setupWiFi() {
   server.on("/save-mqtt", HTTP_POST, handleSaveMQTTConfig); //MQTT保存
   server.on("/factory-reset", HTTP_POST, handleFactoryReset); //恢复出厂设置
   server.on("/api/status", HTTP_GET, handleApiStatus);
+  server.on("/api/settings", HTTP_ANY, handleEnhancedSettings);
   server.on("/control", HTTP_GET, handleControl);
   server.on("/wifi-config", HTTP_GET, handleWifiConfigPage);
   server.on("/scan-wifi", HTTP_GET, handleScanWifi);
@@ -2717,6 +2733,13 @@ void handleRootPage() {
           </div>
 
           <div class="status-row">
+            <span class="status-label">功率:</span>
+            <span class="status-value" id="heaterPowerValue">)=====";
+  html += String(heaterPowerPct()) + "% (" + String(heaterPowerW()) + "W)";
+  html += R"=====(</span>
+          </div>
+
+          <div class="status-row">
             <span class="status-label">仓温:</span>
             <span class="status-value" id="chamberTempValue">)=====";
   if (chamberSensorConnected) {
@@ -2903,6 +2926,23 @@ html += R"=====(" style="width: 80px; padding: 2px;"> ms
             </div>
             <div class="setting-actions">
               <button class="btn-small" onclick="saveAutoDry()">保存</button>
+            </div>
+          </div>
+
+          <div class="setting-block">
+            <div class="setting-row">
+              <span class="setting-desc">时钟显示格式</span>
+              <select id="clockFmt" onchange="saveClockFmt()">
+                <option value="0">24小时制</option>
+                <option value="1">12小时制</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <span class="setting-desc">最大加热功率(额定100W)</span>
+              <input type="number" id="powerLimit" min="20" max="100" step="5" value=")=====";
+  html += String(powerLimitPct);
+  html += R"=====("> <span>%</span>
+              <button class="btn-small" onclick="savePowerLimit()">保存</button>
             </div>
           </div>
         </div>
@@ -3198,6 +3238,21 @@ html += R"=====(" style="width: 80px; padding: 2px;"> ms
     bindEnterSave('autoDryStart', saveAutoDry);
     bindEnterSave('autoDryRun', saveAutoDry);
     bindEnterSave('autoDryCooldown', saveAutoDry);
+
+    function savePowerLimit() {
+      const v = parseInt(document.getElementById('powerLimit').value, 10);
+      if (isNaN(v) || v < 20 || v > 100) { showToast('功率上限需在20-100%之间'); return; }
+      fetch('/api/settings?powerLimit=' + v)
+        .then(() => showToast('功率上限已保存'))
+        .catch(() => showToast('保存失败'));
+    }
+
+    function saveClockFmt() {
+      const v = document.getElementById('clockFmt').value;
+      fetch('/api/settings?clock12=' + v)
+        .then(() => showToast('时间格式已保存'))
+        .catch(() => showToast('保存失败'));
+    }
 
     function saveAutoDry() {
       const startHum = parseFloat(document.getElementById('autoDryStart').value);
@@ -3985,6 +4040,10 @@ html += R"=====(" style="width: 80px; padding: 2px;"> ms
             const input = document.getElementById('autoDryRun');
             if (input && !isNaN(data.autoDryRunMin)) input.value = data.autoDryRunMin;
           }
+          if (data.clock12h !== undefined) {
+            const cf = document.getElementById('clockFmt');
+            if (cf && document.activeElement !== cf) cf.value = data.clock12h ? '1' : '0';
+          }
           if (data.autoDryCooldownMin !== undefined) {
             const input = document.getElementById('autoDryCooldown');
             if (input && !isNaN(data.autoDryCooldownMin)) input.value = data.autoDryCooldownMin;
@@ -4070,6 +4129,8 @@ html += R"=====(" style="width: 80px; padding: 2px;"> ms
             currentTempValue.textContent = data.temp + '℃';
           }
           // 更新仓温显示
+          const heaterPowerEl = document.getElementById('heaterPowerValue');
+          if (heaterPowerEl && data.heaterPower !== undefined) heaterPowerEl.textContent = data.heaterPower + '% (' + data.heaterPowerW + 'W)';
           const chamberTempDisplay = document.getElementById('chamberTempValue');
           if (chamberTempDisplay) {
             if (data.chamberTemp !== null) {
@@ -4415,6 +4476,8 @@ void handleApiStatus() {
 
   // 创建JSON响应
   String json = "{";
+  json += "\"heaterPower\":" + String(heaterPowerPct()) + ",";
+  json += "\"heaterPowerW\":" + String(heaterPowerW()) + ",";
   json += "\"temp\":" + String(currentTemp, 2) + ",";
   if (chamberSensorConnected) {
     json += "\"chamberTemp\":" + String(chamberTemp, 2) + ",";
@@ -4508,6 +4571,7 @@ void handleApiStatus() {
   // 包含最近一次重启原因（如有）
   String savedReset = preferences.getString("last_reset_reason", "");
   json += ",\"resetReason\":\"" + savedReset + "\"";
+  json += "," + enhancedJsonBody();
   
   json += "}";
   
@@ -4516,6 +4580,7 @@ void handleApiStatus() {
 
 // === 清除告警 ===
 void handleClearAlert() {
+  clearSafetyFault(true);
   clearErrorMessage();
   publishState();
   server.send(200, "text/plain", "ok");
@@ -5900,6 +5965,7 @@ void setupMQTT() {
     return;
   }
 
+  mqttClient.setBufferSize(1024);
   mqttClient.setServer(mqtt_server, mqtt_port);
   mqttClient.setCallback(handleMQTT);
 
@@ -5918,7 +5984,7 @@ void reconnectMQTT() {
   if (currentMillis - lastReconnectAttempt >= RECONNECT_INTERVAL) {
     lastReconnectAttempt = currentMillis;
     Serial.print("Attempting MQTT connection...");
-    if (mqttClient.connect("DryerController", mqtt_user, mqtt_pass)) {
+    if (mqttClient.connect("DryerController", mqtt_user, mqtt_pass, TOPIC_AVAILABILITY, 0, true, "offline")) {
       Serial.println("connected");
       
       // 订阅控制主题
@@ -5939,6 +6005,9 @@ void reconnectMQTT() {
       mqttClient.subscribe(TOPIC_SET_AUTO_DRY_START);
       mqttClient.subscribe(TOPIC_SET_AUTO_DRY_DURATION);
       mqttClient.subscribe(TOPIC_SET_AUTO_DRY_COOLDOWN);
+      enhancedMqttSubscribe();
+      mqttClient.publish(TOPIC_AVAILABILITY, "online", true);
+      publishDiscovery();
       mqttClient.publish(TOPIC_STATE_IP, WiFi.localIP().toString().c_str());
 
       // 清除错误显示
@@ -5963,7 +6032,7 @@ void reconnectMQTT() {
 
 void readTemperature() {
   sensors.requestTemperatures();
-  currentTemp = sensors.getTempCByIndex(0);
+  processMainSensor(sensors.getTempCByIndex(0));
   chamberSensor.requestTemperatures();
   double rawChamberTemp = chamberSensor.getTempCByIndex(0);
 
@@ -5996,21 +6065,12 @@ void readTemperature() {
     lastHistoryUpdate_web = currentTime;
   }
 
-  // 主传感器错误处理
-  if (currentTemp == DEVICE_DISCONNECTED_C || isnan(currentTemp) ||
-        currentTemp < -50 || currentTemp > 125) {
-    String errorMsg = "Temp Sensor Error!";
-    String ch_msg = "出风口温度传感器异常";
-    Serial.println(errorMsg);
-    setErrorMessage(errorMsg,ch_msg);
-    stopDrying();
-    mqttClient.publish(TOPIC_ALERTS, ch_msg.c_str());
-    return;
-  }else{
-    if(lastErrorMessage == "Temp Sensor Error!"){
-      clearErrorMessage();
-    }
-  }
+}
+
+static String fmtMinutes(int m) {
+  if (m < 60) return String(m) + "m";
+  int hh = m / 60, mm = m % 60;
+  return mm ? String(hh) + "h" + String(mm) + "m" : String(hh) + "h";
 }
 
 void updateDisplay() {
@@ -6035,13 +6095,41 @@ void updateDisplay() {
     case DRYING: drawZh(111,10,running_15x45,display);; break;
   }
 
-  // 第一行
-  drawZh(0,0,temp_30x13,display);
-  display.setCursor(33, 4);
-  display.print(currentTemp, 1);
-  display.print("/");
-  display.print((int)targetTemp);
-  display.print("C");
+  // 第一行：温度 / 湿度 / 时间 轮播
+  {
+    String clk = clockText();
+    int phases[4];
+    int n = 0;
+    phases[n++] = 0;
+    phases[n++] = 3;
+    if (aht30Connected) phases[n++] = 1;
+    if (clk.length()) phases[n++] = 2;
+    int phase = phases[(millis() / 3000UL) % n];
+    if (phase == 0) {
+      drawZh(0,0,temp_30x13,display);
+      display.setCursor(33, 4);
+      display.print(currentTemp, 1);
+      display.print("/");
+      display.print((int)targetTemp);
+      display.print("C");
+    } else if (phase == 3) {
+      drawZh(0,0,power_30x13,display);
+      display.setCursor(33, 4);
+      display.print(heaterPowerPct());
+      display.print("%/");
+      display.print(heaterPowerW());
+      display.print("W");
+    } else if (phase == 1) {
+      drawZh(0,0,hum_30x13,display);
+      display.setCursor(33, 4);
+      display.print(aht30Humidity, 1);
+      display.print("%");
+    } else {
+      drawZh(0,0,time_30x13,display);
+      display.setCursor(33, 4);
+      display.print(clk);
+    }
+  }
 
   // 第二行
   drawZh(0,14,time_30x13,display);
@@ -6052,17 +6140,19 @@ void updateDisplay() {
     }else{
       int mins = remainingTime / 60;
       int secs = remainingTime % 60;
-      display.print(mins);
-      display.print(":");
-      if (secs < 10) display.print("0");
-      display.print(secs);
+      if (mins >= 60) {
+        display.print(fmtMinutes(mins));
+      } else {
+        display.print(mins);
+        display.print(":");
+        if (secs < 10) display.print("0");
+        display.print(secs);
+      }
       display.print("/");
-      display.print(targetTime);
-      display.print("m");
+      display.print(fmtMinutes(targetTime));
     }
   } else {
-    display.print(targetTime);
-    display.print("min");
+    display.print(fmtMinutes(targetTime));
   }
 
   // 第三行
@@ -6098,6 +6188,10 @@ void updateDisplay() {
 
 void startDrying() {
   if (targetTime < 0) return;
+  if (safetyFault || !sensorHaveValid) {
+    mqttAlert("存在安全故障或传感器无效，禁止启动加热");
+    return;
+  }
   currentState = DRYING;
   safetyShutdown = false;
   dryingStartTime = millis();
@@ -6116,17 +6210,22 @@ void startDrying() {
   // 重置PID状态，避免上一次积分残留
   pidSetpointTemp = currentTemp;
   pidInputTemp = currentTemp;
+  pidOutput = 0;
+  heaterPwmApplied = 0;
+  tempFilterValue = NAN;
   lastPidUpdate = millis();
   heaterPID.SetMode(MANUAL);
   heaterPID.SetMode(AUTOMATIC);
 
   // 打开风扇
-  ledcWrite(FAN_PWM_CHANNEL, fanSpeed);
+  ledcWrite(FAN_PWM_CHANNEL, fanDuty());
 
+  onDryingStarted();
   publishState();
 }
 
 void stopDrying(bool userStop) {
+  onDryingStopped();
   currentState = STANDBY;
   heaterActive = false;
   safetyShutdown = false;
@@ -6163,11 +6262,13 @@ void updateSystemState() {
     }
 
     double absError = fabs(pidSetpointTemp - pidInputTemp);
-    double activeKi = (absError > PID_I_ACTIVE_BAND) ? (Ki * PID_I_REDUCED_FACTOR) : Ki;
+    // 误差很大时停止积分(抗积分饱和)，较大时减小积分
+    double activeKi = (absError > PID_I_ACTIVE_BAND * 2) ? 0.0 : ((absError > PID_I_ACTIVE_BAND) ? (Ki * PID_I_REDUCED_FACTOR) : Ki);
 
     // 根据误差动态调整积分与输出限制，接近目标时限制最大功率
     heaterPID.SetTunings(Kp, activeKi, Kd);
     double maxOutput = absError < PID_NEAR_SETPOINT_BAND ? PID_NEAR_SETPOINT_MAX_OUTPUT : 255;
+    if (maxOutput > heaterMaxPwm()) maxOutput = heaterMaxPwm();
     heaterPID.SetOutputLimits(MIN_PWM, maxOutput);
 
     heaterPID.Compute();
@@ -6175,10 +6276,18 @@ void updateSystemState() {
     int pwm = (int)pidOutput;
     pwm = constrain(pwm, (int)MIN_PWM, (int)maxOutput);
 
-    ledcWrite(HEATER_PWM_CHANNEL, pwm);
+    // 上升斜率限制，降低对PTC和电源的冲击；下降不限
+    int maxUp = (int)(PWM_RISE_PER_SEC * dtSec + 0.5);
+    if (maxUp < 1) maxUp = 1;
+    if (pwm > heaterPwmApplied + maxUp) pwm = heaterPwmApplied + maxUp;
+    heaterPwmApplied = pwm;
+
+    ledcWrite(HEATER_PWM_CHANNEL, (safetyFault || currentState != DRYING) ? 0 : pwm);
   } else if (safetyShutdown) {
+    heaterPwmApplied = 0;
     ledcWrite(HEATER_PWM_CHANNEL, 0);
   } else {
+    heaterPwmApplied = 0;
     ledcWrite(HEATER_PWM_CHANNEL, 0); // 正常关闭加热器
     pidSetpointTemp = targetTemp;
   }
@@ -6187,11 +6296,19 @@ void updateSystemState() {
 }
 
 void controlFan() {
+  // 故障时风扇全速散热
+  if (safetyFault) {
+    if (faultFanNeeded()) {
+      fanRunning = true;
+      ledcWrite(FAN_PWM_CHANNEL, 255);
+    }
+    return;
+  }
 
   // 全局风扇控制：温度 > 40℃ 就启动风扇
   if (currentTemp > 40.0) {
     fanRunning = true;
-    ledcWrite(FAN_PWM_CHANNEL, fanSpeed);
+    ledcWrite(FAN_PWM_CHANNEL, fanDuty());
   }
   // 温度 <= 40℃ 关闭风扇（但烘干状态除外）
   else if (currentTemp <= 40.0 && !(currentState == DRYING || autotuneState != ATUNE_OFF)) {
@@ -6204,7 +6321,7 @@ void controlFan() {
   // 烘干状态：即使温度低于40℃也保持风扇运行
   if (currentState == DRYING) {
     fanRunning = true;
-    ledcWrite(FAN_PWM_CHANNEL, fanSpeed);
+    ledcWrite(FAN_PWM_CHANNEL, fanDuty());
   }
 }
 
@@ -6217,6 +6334,8 @@ void handleMQTT(char* topic, byte* payload, unsigned int length) {
   Serial.print(topic);
   Serial.print("] ");
   Serial.println(message);
+
+  if (handleEnhancedMQTT(topic, message)) return;
 
   // 设置温度
   if (strcmp(topic, TOPIC_SET_TEMP) == 0) {
@@ -6516,6 +6635,8 @@ void publishState() {
   if(lastErrorMessage == ""){
     mqttClient.publish(TOPIC_ALERTS, "无");
   }
+
+  publishEnhancedState();
 }
 
 void safetyCheck() {
@@ -6536,6 +6657,10 @@ void safetyCheck() {
   // 检查是否可以恢复加热
   if (safetyShutdown && currentTemp <= safetyResumeTemp) {
     safetyShutdown = false;
+    heaterPID.SetMode(MANUAL);
+    pidOutput = 0;
+    heaterPwmApplied = 0;
+    heaterPID.SetMode(AUTOMATIC);
     String resumeMsg = "Heating resumed";
     Serial.println("Safety: " + resumeMsg);
     heaterActive = true;
@@ -7734,6 +7859,7 @@ void handleFirmwareUpdate() {
     }
     
     updateSize = 0;
+    if (currentState != STANDBY) stopDrying();
     
     // 开始固件更新
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
@@ -7744,6 +7870,7 @@ void handleFirmwareUpdate() {
     updateInProgress = true;
     
   } else if (upload.status == UPLOAD_FILE_WRITE && updateInProgress) {
+    watchdogFeed();
     // 写入固件数据
     if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
       Update.printError(Serial);
@@ -7800,6 +7927,7 @@ bool reconnectWiFi() {
   
   while (WiFi.status() != WL_CONNECTED && attempts < MAX_ATTEMPTS) {
     delay(1000);
+    watchdogFeed();
     attempts++;
     Serial.print(".");
   }
@@ -7820,6 +7948,8 @@ bool reconnectWiFi() {
 void handleTempUpdate() {
   // 创建JSON响应
   String json = "{";
+  json += "\"heaterPower\":" + String(heaterPowerPct()) + ",";
+  json += "\"heaterPowerW\":" + String(heaterPowerW()) + ",";
   json += "\"temp\":" + String(currentTemp, 1) + ",";
   if (chamberSensorConnected) {
     json += "\"chamberTemp\":" + String(chamberTemp, 1) + ",";
