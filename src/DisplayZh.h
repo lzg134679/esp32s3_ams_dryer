@@ -37,6 +37,8 @@ extern Bitmap wifi_disconnected_20;
 extern Bitmap temp_30x13;
 extern Bitmap mode_30x13;
 extern Bitmap time_30x13;
+extern Bitmap hum_30x13;
+extern Bitmap power_30x13;
 extern Bitmap cangtemp_30x13;
 extern Bitmap custom_39x13;
 extern Bitmap cang_temp_noconnect_39x13;
